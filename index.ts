@@ -33,10 +33,12 @@
  *   pi --provider anthropic-vertex --model claude-opus-4-6
  */
 
-import Anthropic from "@anthropic-ai/sdk";
-import { AnthropicVertex } from "@anthropic-ai/vertex-sdk";
+import type Anthropic from "@anthropic-ai/sdk";
+import type { AnthropicVertex } from "@anthropic-ai/vertex-sdk";
 import {
+  createAssistantMessageEventStream,
   getApiProvider,
+  type AssistantMessage,
   type AnthropicMessagesCompat,
   type AnthropicOptions,
   type Api,
@@ -122,19 +124,33 @@ export default function (pi: ExtensionAPI) {
         options?.env?.CLOUD_ML_REGION ||
         options?.env?.GOOGLE_CLOUD_LOCATION ||
         region;
-      const client = getOrCreateClient(effectiveProject!, effectiveRegion);
-      const anthropicOptions = mapStreamToAnthropicOptions(
-        client,
-        options,
-        model,
-        context,
-      );
       // The registry's wrapStream() guard rejects any model whose api field
       // doesn't match the registered api. Our models are registered as
       // "anthropic-vertex" but we're calling the "anthropic-messages" provider,
       // so we patch the api field to pass the guard.
       const patchedModel = { ...model, api: "anthropic-messages" as Api };
-      return anthropicApi.stream(patchedModel, context, anthropicOptions);
+      // The client needs the Vertex SDK, which is loaded at the first request
+      // (see loadVertexSdk), so the built-in stream is forwarded once it is.
+      const stream = createAssistantMessageEventStream();
+      void (async () => {
+        try {
+          const client = await getOrCreateClient(effectiveProject!, effectiveRegion);
+          const anthropicOptions = mapStreamToAnthropicOptions(
+            client,
+            options,
+            model,
+            context,
+          );
+          for await (const event of anthropicApi.stream(patchedModel, context, anthropicOptions))
+            stream.push(event);
+          stream.end();
+        } catch (error) {
+          const reason = options?.signal?.aborted ? "aborted" : "error";
+          stream.push({ type: "error", reason, error: failedMessage(model, reason, error) });
+          stream.end();
+        }
+      })();
+      return stream;
     },
   });
 }
@@ -152,17 +168,60 @@ function stripUnsupportedVertexFeatures(compat: Model<Api>["compat"]): Model<Api
   return rest;
 }
 
+// The Vertex SDK and the Google auth library it pulls in are loaded at the
+// first request rather than when pi starts: they add about 6 MB of heap to
+// every pi process that loads this extension, used or not.
+let vertexSdk: Promise<typeof import("@anthropic-ai/vertex-sdk")> | undefined;
+function loadVertexSdk() {
+  if (!vertexSdk) {
+    vertexSdk = import("@anthropic-ai/vertex-sdk");
+    // a failed load is tried again at the next request
+    vertexSdk.catch(() => {
+      vertexSdk = undefined;
+    });
+  }
+  return vertexSdk;
+}
+
 // Client cache keyed by "project:region" so requests with different resolved
 // credentials (e.g. auth.json vs env var) each get their own client.
 const clients = new Map<string, AnthropicVertex>();
-function getOrCreateClient(projectId: string, region: string): AnthropicVertex {
+async function getOrCreateClient(projectId: string, region: string): Promise<AnthropicVertex> {
   const key = `${projectId}:${region}`;
   let client = clients.get(key);
   if (!client) {
-    client = new AnthropicVertex({ projectId, region });
+    const { AnthropicVertex } = await loadVertexSdk();
+    client = clients.get(key) ?? new AnthropicVertex({ projectId, region });
     clients.set(key, client);
   }
   return client;
+}
+
+// The message for a request that failed before the built-in stream started,
+// shaped as the built-in stream's own error message.
+function failedMessage(
+  model: Model<Api>,
+  reason: "aborted" | "error",
+  error: unknown,
+): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: reason,
+    errorMessage: error instanceof Error ? error.message : JSON.stringify(error),
+    timestamp: Date.now(),
+  };
 }
 
 /**
